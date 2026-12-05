@@ -5,6 +5,7 @@ services:
     environment:
       NODE_NAME: ns1
       ZONE_TTL: "300"
+      EDNS_MAX_UDP_SIZE: "1232"
     ports:
       - "5301:53/udp"
       - "5301:53/tcp"
@@ -21,6 +22,7 @@ services:
     environment:
       NODE_NAME: ns2
       ZONE_TTL: "300"
+      EDNS_MAX_UDP_SIZE: "1232"
     ports:
       - "5302:53/udp"
       - "5302:53/tcp"
@@ -44,6 +46,12 @@ services:
       ZONE_TTL: "300"
       PUBLISH_MODE: immediate
       COALESCE_MS: "250"
+      # EDNS(0) UDP payload size the planner advertises; a node answering
+      # within this size returns the whole TXT set in one datagram.
+      EDNS_UDP_SIZE: "1232"
+      # Seconds a node is kept on plain-UDP/TCP after its extended UDP black
+      # holes (only entered once a complete TCP answer proves the node is up).
+      EDNS_COOLDOWN_S: "5"
     ports:
       - "8000:8000"
     depends_on:

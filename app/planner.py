@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -28,13 +29,21 @@ from typing import Dict, List, Optional, Tuple
 
 import httpx
 import uvicorn
-from dnslib import DNSRecord, QTYPE
+from dnslib import DNSRecord, EDNS0, QTYPE
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 log = logging.getLogger("planner")
 
 NAME_RE = re.compile(r"^[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?$")
+
+# Transport labels recorded per attempt, in the order a degraded query can
+# walk them: EDNS(0) UDP -> plain UDP -> TCP.
+TRANSPORT_EDNS_UDP = "edns-udp"
+TRANSPORT_UDP = "udp"
+TRANSPORT_TCP = "tcp"
+# How much query history to keep per node for the /transport view.
+TRANSPORT_HISTORY_LIMIT = 100
 
 
 def norm_name(name: str) -> str:
@@ -84,6 +93,12 @@ class NodeObservation(BaseModel):
     seen: bool
     values: List[str] = Field(default_factory=list)
     error: Optional[str] = None
+    # Transports attempted for *this* readiness query, in order, e.g.
+    # ["edns-udp"] or ["edns-udp", "tcp"].
+    transports: List[str] = Field(default_factory=list)
+    truncated: bool = False
+    # Whether the node's extended-UDP cooldown was active when this query ran.
+    edns_cooldown_active: bool = False
 
 
 class ReadinessOut(BaseModel):
@@ -108,12 +123,39 @@ class NodePushStatus(BaseModel):
     last_at: Optional[float] = None
 
 
+class TransportEvent(BaseModel):
+    at: float
+    name: str
+    transports: List[str]
+    ok: bool
+    error: Optional[str] = None
+    truncated: bool = False
+    cooldown_active: bool = False
+
+
+class NodeTransport(BaseModel):
+    node: str
+    edns_udp_size: int
+    cooldown_seconds: float
+    cooldown_active: bool
+    cooldown_until: Optional[float]
+    cooldown_entered_count: int
+    attempts: Dict[str, int]
+    last_error: Optional[str] = None
+    history: List[TransportEvent] = Field(default_factory=list)
+
+
 class NodeInfo(BaseModel):
     id: str
     api_url: str
     dns: str
     healthy: bool
     last_error: Optional[str] = None
+    edns_udp_size: int
+    edns_cooldown_seconds: float
+    edns_cooldown_active: bool
+    edns_cooldown_until: Optional[float] = None
+    transport_attempts: Dict[str, int] = Field(default_factory=dict)
     pushes: List[NodePushStatus] = Field(default_factory=list)
 
 
@@ -143,6 +185,14 @@ class NodeState:
     confirmed: Dict[str, Tuple[List[str], int]] = field(default_factory=dict)
     # name -> last push result for visibility
     last_push: Dict[str, Dict] = field(default_factory=dict)
+    # EDNS(0) transport state.  When an extended-UDP query times out and the
+    # TCP retry returns the *complete* answer, the node enters cooldown: until
+    # ``edns_cooldown_until`` the planner skips extended UDP for it and uses
+    # plain UDP (TCP on truncation) while the other node is queried normally.
+    edns_cooldown_until: float = 0.0
+    edns_cooldown_entered_count: int = 0
+    transport_attempts: Dict[str, int] = field(default_factory=dict)
+    transport_history: List[Dict] = field(default_factory=list)
 
 
 class Planner:
@@ -154,6 +204,8 @@ class Planner:
         coalesce_ms: int = 250,
         push_timeout: float = 3.0,
         dns_timeout: float = 1.5,
+        edns_udp_size: int = 1232,
+        edns_cooldown_seconds: float = 30.0,
     ) -> None:
         self.nodes = {n.node_id: n for n in nodes}
         self.ttl = ttl
@@ -163,6 +215,11 @@ class Planner:
         self.coalesce_ms = coalesce_ms
         self.push_timeout = push_timeout
         self.dns_timeout = dns_timeout
+        # UDP payload size advertised in the planner's EDNS(0) OPT record.
+        self.edns_udp_size = edns_udp_size
+        # How long a node stays on plain-UDP/TCP after its extended UDP black
+        # holes (only entered after a full TCP answer proves the node is up).
+        self.edns_cooldown_seconds = edns_cooldown_seconds
 
         self._lock = threading.RLock()
         self.orders: Dict[str, Order] = {}
@@ -334,25 +391,186 @@ class Planner:
             return {"ok": False, "status": "unreachable", "error": f"{type(exc).__name__}: {exc}"}
 
     # -- DNS observation ---------------------------------------------------
+    def _record_transport(
+        self,
+        node: NodeState,
+        name: str,
+        transports: List[str],
+        ok: bool,
+        error: Optional[str],
+        truncated: bool,
+        cooldown_active: bool,
+    ) -> None:
+        for t in transports:
+            node.transport_attempts[t] = node.transport_attempts.get(t, 0) + 1
+        event = {
+            "at": time.time(),
+            "name": name,
+            "transports": list(transports),
+            "ok": ok,
+            "error": error,
+            "truncated": truncated,
+            "cooldown_active": cooldown_active,
+        }
+        node.transport_history.append(event)
+        del node.transport_history[:-TRANSPORT_HISTORY_LIMIT]
+        if not ok:
+            node.last_error = error
+
+    @staticmethod
+    def _build_question(qname: str, edns: bool, udp_size: int) -> DNSRecord:
+        q = DNSRecord.question(qname, "TXT")
+        q.header.id = 0
+        if edns:
+            # Advertise our receive buffer so the node may answer beyond 512
+            # bytes in one UDP datagram.
+            q.add_ar(EDNS0(udp_len=udp_size))
+        return q
+
+    def _parse_txt_values(self, raw: bytes) -> List[str]:
+        reply = DNSRecord.parse(raw)
+        values = []
+        for rr in reply.rr:
+            if rr.rtype != QTYPE.TXT:
+                continue
+            values.append(b"".join(rr.rdata.data).decode("utf-8", "replace"))
+        return sorted(values), bool(reply.header.tc)
+
     def query_node(self, node: NodeState, name: str) -> NodeObservation:
+        """Query one node for the full TXT set, choosing the transport.
+
+        Normal path: one EDNS(0) UDP query.  If the node sets TC the answer
+        does not fit even the negotiated size, so retry over TCP (this is
+        ordinary truncation, not a cooldown event).  If the extended UDP
+        datagram times out (e.g. a middlebox black-holes large packets),
+        retry over TCP; the node is put into cooldown only once that TCP
+        answer comes back complete.  During cooldown we use plain UDP (and
+        TCP if that truncates); when the cooldown expires we try extended
+        UDP again.  The other node is always queried independently.
+        """
         qname = name if name.endswith(".") else name + "."
+        transports: List[str] = []
+        truncated = False
+        now = time.time()
+        cooldown_active = now < node.edns_cooldown_until
+        first_transport = TRANSPORT_UDP if cooldown_active else TRANSPORT_EDNS_UDP
         try:
-            q = DNSRecord.question(qname, "TXT")
-            q.header.id = 0
-            raw = q.send(node.dns_host, node.dns_port, timeout=self.dns_timeout)
-            reply = DNSRecord.parse(raw)
-            if reply.header.tc:
-                # Truncated UDP answer: the full record set needs TCP.
-                raw = q.send(node.dns_host, node.dns_port, tcp=True, timeout=self.dns_timeout)
-                reply = DNSRecord.parse(raw)
-            values = []
-            for rr in reply.rr:
-                if rr.rtype != QTYPE.TXT:
-                    continue
-                values.append(b"".join(rr.rdata.data).decode("utf-8", "replace"))
-            return NodeObservation(seen=bool(values), values=sorted(values))
+            q = self._build_question(
+                qname,
+                edns=not cooldown_active,
+                udp_size=self.edns_udp_size,
+            )
+            transports.append(first_transport)
+            try:
+                raw = q.send(node.dns_host, node.dns_port, timeout=self.dns_timeout)
+            except (socket.timeout, TimeoutError, OSError) as exc:
+                # Extended (or plain) UDP did not come back.  Retry the same
+                # question over TCP so readiness still reflects the node's
+                # real zone.
+                log.warning(
+                    "node=%s %s query timed out (%s); retrying over TCP",
+                    node.node_id,
+                    first_transport,
+                    type(exc).__name__,
+                )
+                transports.append(TRANSPORT_TCP)
+                raw = q.send(
+                    node.dns_host,
+                    node.dns_port,
+                    tcp=True,
+                    timeout=self.dns_timeout,
+                )
+                values, tc = self._parse_txt_values(raw)
+                # Cooldown only starts once the *complete* TCP answer proves
+                # the node itself is healthy -- a dead node must not be
+                # parked in cooldown on the strength of a failed probe.
+                if not tc:
+                    if first_transport == TRANSPORT_EDNS_UDP:
+                        node.edns_cooldown_until = (
+                            time.time() + self.edns_cooldown_seconds
+                        )
+                        node.edns_cooldown_entered_count += 1
+                        log.warning(
+                            "node=%s EDNS-UDP cooldown for %.1fs (TCP answer complete)",
+                            node.node_id,
+                            self.edns_cooldown_seconds,
+                        )
+                    self._record_transport(
+                        node, name, transports, True, None, False, cooldown_active
+                    )
+                    return NodeObservation(
+                        seen=bool(values),
+                        values=values,
+                        transports=transports,
+                        truncated=False,
+                        edns_cooldown_active=cooldown_active,
+                    )
+                # TCP itself came back truncated/empty: treat as a failure
+                # rather than a cooldown entry.
+                raise RuntimeError("TCP retry returned a truncated answer")
+
+            values, tc = self._parse_txt_values(raw)
+            if tc:
+                # Ordinary size-based truncation: the node explicitly asked
+                # for TCP.  This does not trigger cooldown.
+                truncated = True
+                transports.append(TRANSPORT_TCP)
+                raw = q.send(
+                    node.dns_host,
+                    node.dns_port,
+                    tcp=True,
+                    timeout=self.dns_timeout,
+                )
+                values, tc2 = self._parse_txt_values(raw)
+                if tc2:
+                    raise RuntimeError("TCP retry returned a truncated answer")
+            self._record_transport(
+                node, name, transports, True, None, truncated, cooldown_active
+            )
+            return NodeObservation(
+                seen=bool(values),
+                values=values,
+                transports=transports,
+                truncated=truncated,
+                edns_cooldown_active=cooldown_active,
+            )
         except Exception as exc:
-            return NodeObservation(seen=False, error=f"{type(exc).__name__}: {exc}")
+            error = f"{type(exc).__name__}: {exc}"
+            self._record_transport(
+                node, name, transports, False, error, truncated, cooldown_active
+            )
+            return NodeObservation(
+                seen=False,
+                error=error,
+                transports=transports,
+                truncated=truncated,
+                edns_cooldown_active=cooldown_active,
+            )
+
+    def transport_view(self) -> List[Dict]:
+        """Per-node EDNS cooldown state and the transports tried so far."""
+        with self._lock:
+            now = time.time()
+            out = []
+            for nid, node in self.nodes.items():
+                out.append(
+                    {
+                        "node": nid,
+                        "edns_udp_size": self.edns_udp_size,
+                        "cooldown_seconds": self.edns_cooldown_seconds,
+                        "cooldown_active": now < node.edns_cooldown_until,
+                        "cooldown_until": (
+                            node.edns_cooldown_until
+                            if node.edns_cooldown_until > now
+                            else None
+                        ),
+                        "cooldown_entered_count": node.edns_cooldown_entered_count,
+                        "attempts": dict(node.transport_attempts),
+                        "last_error": node.last_error,
+                        "history": list(node.transport_history),
+                    }
+                )
+            return out
 
     def readiness(self, order_id: str) -> ReadinessOut:
         with self._lock:
@@ -493,6 +711,7 @@ class Planner:
     def state_view(self) -> Dict:
         with self._lock:
             nodes = []
+            now = time.time()
             for nid, n in self.nodes.items():
                 pushes = []
                 for name, last in sorted(n.last_push.items()):
@@ -515,6 +734,15 @@ class Planner:
                         dns=f"{n.dns_host}:{n.dns_port}",
                         healthy=n.healthy,
                         last_error=n.last_error,
+                        edns_udp_size=self.edns_udp_size,
+                        edns_cooldown_seconds=self.edns_cooldown_seconds,
+                        edns_cooldown_active=now < n.edns_cooldown_until,
+                        edns_cooldown_until=(
+                            n.edns_cooldown_until
+                            if n.edns_cooldown_until > now
+                            else None
+                        ),
+                        transport_attempts=dict(n.transport_attempts),
                         pushes=pushes,
                     )
                 )
@@ -560,6 +788,8 @@ def build_planner_from_env() -> Planner:
         coalesce_ms=int(os.environ.get("COALESCE_MS", "250")),
         push_timeout=float(os.environ.get("PUSH_TIMEOUT", "3")),
         dns_timeout=float(os.environ.get("DNS_TIMEOUT", "1.5")),
+        edns_udp_size=int(os.environ.get("EDNS_UDP_SIZE", "1232")),
+        edns_cooldown_seconds=float(os.environ.get("EDNS_COOLDOWN_S", "30")),
     )
 
 
@@ -670,11 +900,25 @@ def build_app(planner: Planner) -> FastAPI:
                 node.last_push.clear()
                 node.healthy = True
                 node.last_error = None
+                node.edns_cooldown_until = 0.0
+                node.edns_cooldown_entered_count = 0
+                node.transport_attempts.clear()
+                node.transport_history.clear()
         return {"ok": True, "state": planner.state_view()}
 
     @app.get("/state")
     def state():
         return planner.state_view()
+
+    @app.get("/transport", response_model=List[NodeTransport])
+    def transport():
+        """Per-node EDNS(0) cooldown state and every transport attempted.
+
+        Shows, for each node, whether extended UDP is in cooldown, when it
+        ends, how often cooldown was entered, the attempt counts for
+        edns-udp/udp/tcp and the recent per-query transport history.
+        """
+        return planner.transport_view()
 
     @app.get("/nodes", response_model=List[NodeInfo])
     def nodes():

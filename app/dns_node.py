@@ -4,6 +4,25 @@ The node keeps its own in-memory TXT zone.  The planner pushes desired record
 sets to it over ``POST /zone``; ACME clients read them over real DNS.  The two
 nodes keep *separate* state on purpose: one can lag or fail while the other
 still answers.
+
+EDNS(0)
+-------
+A renewal check has to read the *whole* TXT record set (several orders can
+share one validation name).  Without EDNS(0) a UDP answer is limited to 512
+bytes and any larger set forces a second query over TCP.  Both the planner and
+this node therefore speak EDNS(0):
+
+* When the request carries an OPT record, the node answers with the smallest
+  of the client-advertised UDP payload size and its own configured upper bound
+  (``--max-udp-size`` / ``EDNS_MAX_UDP_SIZE``, default 1232).  The full TXT
+  set goes back in one UDP datagram whenever it fits.
+* When the request carries no OPT record, the classic 512-byte limit applies.
+* If the full answer does not fit the effective limit, the node sets TC and
+  sends no answers; the client retries over TCP, where the size is unlimited.
+* ``POST /admin/drop_large_udp`` simulates a path that black-holes extended
+  UDP replies: every UDP answer larger than 512 bytes is silently dropped so
+  the planner experiences an EDNS-UDP timeout and can demonstrate its
+  TCP fallback / cooldown behaviour.  TCP answers are never dropped.
 """
 
 from __future__ import annotations
@@ -12,15 +31,28 @@ import argparse
 import logging
 import os
 import threading
-from typing import Dict, List, Tuple
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
 
 import uvicorn
-from dnslib import QTYPE, RR, TXT
-from dnslib.server import BaseResolver, DNSLogger, DNSServer
+from dnslib import EDNS0, QTYPE, RR, TXT
+from dnslib.dns import DNSError, DNSRecord
+from dnslib.server import BaseResolver, DNSHandler, DNSLogger, DNSServer
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
 log = logging.getLogger("dns_node")
+
+# Classic DNS UDP payload limit when the client does not advertise EDNS(0).
+CLASSIC_UDP_LIMIT = 512
+# Default upper bound the node is willing to put on the wire even when a
+# client advertises more.  1232 is the recommended value from RFC 6891
+# (fragmentation-safe), matching what major public resolvers use.
+DEFAULT_EDNS_MAX_UDP_SIZE = 1232
+
+
+class ReplyDropped(DNSError):
+    """Raised inside the UDP handler to simulate a black-holed large reply."""
 
 
 def txt_chunks(value: str) -> List[bytes]:
@@ -113,11 +145,94 @@ class ZoneStore:
             return "applied" if not unchanged else "noop"
 
 
+@dataclass
+class NodeHooks:
+    """Mutable demo/test hooks shared by the control plane and data plane.
+
+    ``drop_large_udp`` makes the UDP data path silently swallow every answer
+    larger than the classic 512-byte limit, emulating a network that black-
+    holes large EDNS UDP replies.  TCP and small UDP answers are unaffected.
+    Counters make the behaviour observable through the HTTP API.
+    """
+
+    drop_large_udp: bool = False
+    large_udp_dropped: int = 0
+    large_udp_sent: int = 0
+    tcp_answers: int = 0
+    truncated_udp: int = 0
+
+
+class DroppableDNSHandler(DNSHandler):
+    """DNS handler that treats a ``ReplyDropped`` resolver result as silence.
+
+    dnslib's default handler would crash on a resolver returning/raising
+    anything odd; a DNSError is caught and logged through ``log_error`` which
+    the quiet logger suppresses, so raising here simply leaves the client
+    waiting until its socket times out -- exactly a black-holed datagram.
+    """
+
+    def get_reply(self, data):
+        request = DNSRecord.parse(data)
+        self.server.logger.log_request(self, request)
+        resolver = self.server.resolver
+        reply = resolver.resolve(request, self)
+        if reply is None:
+            raise ReplyDropped("large UDP reply dropped by demo hook")
+        self.server.logger.log_reply(self, reply)
+        if self.protocol == "udp":
+            rdata = reply.pack()
+            if self.udplen and len(rdata) > self.udplen:
+                truncated_reply = reply.truncate()
+                rdata = truncated_reply.pack()
+                self.server.logger.log_truncated(self, truncated_reply)
+        else:
+            rdata = reply.pack()
+        return rdata
+
+
 class ZoneResolver(BaseResolver):
-    def __init__(self, store: ZoneStore) -> None:
+    def __init__(self, store: ZoneStore, hooks: Optional[NodeHooks] = None,
+                 max_udp_size: int = DEFAULT_EDNS_MAX_UDP_SIZE) -> None:
         self.store = store
+        self.hooks = hooks or NodeHooks()
+        self.max_udp_size = max_udp_size
+
+    @staticmethod
+    def _edns_udp_limit(request: DNSRecord) -> Optional[int]:
+        """Return the client-advertised EDNS UDP payload size, or None.
+
+        None means the request has no OPT record, so the classic 512-byte
+        limit applies.  A bogus/zero advertised size is treated like "no
+        extension" rather than as permission to send 0-byte datagrams.
+        """
+        for ar in request.ar:
+            if ar.rtype == QTYPE.OPT:
+                advertised = int(ar.rclass)
+                return advertised if advertised >= CLASSIC_UDP_LIMIT else None
+        return None
+
+    def _truncated_reply(self, request: DNSRecord, limit: int, edns: bool) -> DNSRecord:
+        reply = request.reply()
+        reply.header.aa = 1
+        reply.header.tc = 1
+        # Mirror the negotiated limit back in the OPT pseudo-section whenever
+        # the client spoke EDNS(0) -- even if the negotiated limit itself is
+        # 512.  Plain clients keep a plain truncated answer.
+        if edns:
+            reply.add_ar(EDNS0(udp_len=limit))
+        return reply
 
     def resolve(self, request, handler):
+        protocol = getattr(handler, "protocol", "udp")
+        advertised = self._edns_udp_limit(request)
+        # The node answers no larger than what *this request* allows, and
+        # never larger than its own configured upper bound.
+        limit = (
+            min(advertised, self.max_udp_size)
+            if advertised is not None
+            else CLASSIC_UDP_LIMIT
+        )
+
         reply = request.reply()
         reply.header.aa = 1
         if request.q.qtype == QTYPE.TXT:
@@ -126,13 +241,69 @@ class ZoneResolver(BaseResolver):
                 reply.add_answer(
                     RR(request.q.qname, QTYPE.TXT, rdata=TXT(txt_chunks(value)), ttl=ttl)
                 )
-        # ACME clients retry over TCP when TC is set, so a record set that
-        # cannot fit in a 512-byte UDP answer is not silently cut off.
-        if getattr(handler, "protocol", "udp") == "udp" and len(reply.pack()) > 512:
-            reply = request.reply()
-            reply.header.aa = 1
-            reply.header.tc = 1
+        if advertised is not None:
+            reply.add_ar(EDNS0(udp_len=limit))
+
+        if protocol != "udp":
+            # TCP has no 512-byte ceiling and is never dropped: the whole
+            # record set always comes back.
+            self.hooks.tcp_answers += 1
+            return reply
+
+        packed = reply.pack()
+        if len(packed) > limit:
+            # The full set does not fit: signal truncation so the client
+            # retries over TCP instead of silently cutting records off.
+            self.hooks.truncated_udp += 1
+            log.info(
+                "node=%s TC: answer %s bytes > UDP limit %s (advertised=%s)",
+                self.store.node,
+                len(packed),
+                limit,
+                advertised,
+            )
+            return self._truncated_reply(
+                request, limit, edns=advertised is not None
+            )
+
+        if len(packed) > CLASSIC_UDP_LIMIT and self.hooks.drop_large_udp:
+            # Simulated black hole for extended UDP replies.  Returning None
+            # makes DroppableDNSHandler stay silent; the planner's UDP recv
+            # times out and it falls back to TCP.
+            self.hooks.large_udp_dropped += 1
+            log.warning(
+                "node=%s DROP extended UDP reply (%s bytes) by demo hook",
+                self.store.node,
+                len(packed),
+            )
+            return None
+        if len(packed) > CLASSIC_UDP_LIMIT:
+            self.hooks.large_udp_sent += 1
         return reply
+
+
+def build_dns_servers(
+    resolver: ZoneResolver, address: str, port: int, logger: DNSLogger
+) -> List[DNSServer]:
+    """UDP + TCP listeners sharing one resolver, with drop support."""
+    return [
+        DNSServer(
+            resolver,
+            address=address,
+            port=port,
+            tcp=False,
+            logger=logger,
+            handler=DroppableDNSHandler,
+        ),
+        DNSServer(
+            resolver,
+            address=address,
+            port=port,
+            tcp=True,
+            logger=logger,
+            handler=DroppableDNSHandler,
+        ),
+    ]
 
 
 class UpdateIn(BaseModel):
@@ -149,7 +320,9 @@ class UpdateOut(BaseModel):
     values: List[str]
 
 
-def build_app(store: ZoneStore) -> FastAPI:
+def build_app(store: ZoneStore, hooks: Optional[NodeHooks] = None,
+              max_udp_size: int = DEFAULT_EDNS_MAX_UDP_SIZE) -> FastAPI:
+    hooks = hooks or NodeHooks()
     app = FastAPI(title=f"dns-node-{store.node}")
     # Demo/test hooks.  ``fail_after=-1`` disables failure injection; any
     # non-negative value means "fail every push once this many have been
@@ -159,6 +332,8 @@ def build_app(store: ZoneStore) -> FastAPI:
     app.state.fail_after = -1
     app.state.push_count = 0
     app.state.delay_ms = 0
+    app.state.hooks = hooks
+    app.state.max_udp_size = max_udp_size
 
     @app.get("/health")
     def health():
@@ -171,6 +346,12 @@ def build_app(store: ZoneStore) -> FastAPI:
             "pushing_enabled": app.state.fail_after < 0
             or app.state.push_count <= app.state.fail_after,
             "delay_ms": app.state.delay_ms,
+            "edns_max_udp_size": max_udp_size,
+            "drop_large_udp": hooks.drop_large_udp,
+            "large_udp_sent": hooks.large_udp_sent,
+            "large_udp_dropped": hooks.large_udp_dropped,
+            "truncated_udp": hooks.truncated_udp,
+            "tcp_answers": hooks.tcp_answers,
         }
 
     @app.get("/zone")
@@ -257,9 +438,28 @@ def build_app(store: ZoneStore) -> FastAPI:
         app.state.delay_ms = max(0, ms)
         return {"node": store.node, "delay_ms": app.state.delay_ms}
 
+    @app.post("/admin/drop_large_udp")
+    def set_drop_large_udp(enabled: bool = True):
+        """Black-hole UDP answers larger than 512 bytes (EDNS fallback demo).
+
+        TCP and small UDP answers keep flowing, so the node stays reachable
+        while extended-UDP replies time out.
+        """
+        hooks.drop_large_udp = enabled
+        log.warning(
+            "node=%s large-UDP drop hook %s",
+            store.node,
+            "ENABLED" if enabled else "disabled",
+        )
+        return {
+            "node": store.node,
+            "drop_large_udp": hooks.drop_large_udp,
+            "large_udp_dropped": hooks.large_udp_dropped,
+        }
+
     @app.post("/admin/reset")
     def reset():
-        """Demo/test only: clear the zone and the failure/delay hooks."""
+        """Demo/test only: clear the zone and all demo hooks/counters."""
         with store._lock:
             store._tx.clear()
             store._name_gen.clear()
@@ -268,6 +468,11 @@ def build_app(store: ZoneStore) -> FastAPI:
         app.state.fail_after = -1
         app.state.push_count = 0
         app.state.delay_ms = 0
+        hooks.drop_large_udp = False
+        hooks.large_udp_dropped = 0
+        hooks.large_udp_sent = 0
+        hooks.tcp_answers = 0
+        hooks.truncated_udp = 0
         return {"node": store.node, "ok": True}
 
     return app
@@ -279,6 +484,12 @@ def main() -> None:
     parser.add_argument("--dns-port", type=int, default=int(os.environ.get("DNS_PORT", "53")))
     parser.add_argument("--api-port", type=int, default=int(os.environ.get("API_PORT", "8053")))
     parser.add_argument("--ttl", type=int, default=int(os.environ.get("ZONE_TTL", "60")))
+    parser.add_argument(
+        "--max-udp-size",
+        type=int,
+        default=int(os.environ.get("EDNS_MAX_UDP_SIZE", str(DEFAULT_EDNS_MAX_UDP_SIZE))),
+        help="largest UDP payload this node will emit (EDNS(0) upper bound)",
+    )
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.INFO,
@@ -286,17 +497,26 @@ def main() -> None:
     )
 
     store = ZoneStore(args.node, args.ttl)
-    resolver = ZoneResolver(store)
+    hooks = NodeHooks()
+    resolver = ZoneResolver(store, hooks, max_udp_size=args.max_udp_size)
     quiet = DNSLogger(log="-request,-reply,-truncated,-error")
-    servers = [
-        DNSServer(resolver, address="0.0.0.0", port=args.dns_port, tcp=False, logger=quiet),
-        DNSServer(resolver, address="0.0.0.0", port=args.dns_port, tcp=True, logger=quiet),
-    ]
+    servers = build_dns_servers(resolver, "0.0.0.0", args.dns_port, quiet)
     for s in servers:
         s.start_thread()
 
-    log.info("node=%s dns=:%s api=:%s", args.node, args.dns_port, args.api_port)
-    uvicorn.run(build_app(store), host="0.0.0.0", port=args.api_port, log_level="warning")
+    log.info(
+        "node=%s dns=:%s api=:%s edns_max_udp_size=%s",
+        args.node,
+        args.dns_port,
+        args.api_port,
+        args.max_udp_size,
+    )
+    uvicorn.run(
+        build_app(store, hooks, args.max_udp_size),
+        host="0.0.0.0",
+        port=args.api_port,
+        log_level="warning",
+    )
 
 
 if __name__ == "__main__":

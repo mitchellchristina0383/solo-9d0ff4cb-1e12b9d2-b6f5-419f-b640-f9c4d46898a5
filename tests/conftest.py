@@ -47,28 +47,21 @@ class UvicornInThread:
 
 
 class NodeRig:
-    def __init__(self, node_id: str) -> None:
+    def __init__(self, node_id: str, max_udp_size: int = 1232) -> None:
         self.node_id = node_id
         self.dns_port = free_port()
         self.api_port = free_port()
         self.store = dns_node.ZoneStore(node_id)
-        self.app = dns_node.build_app(self.store)
-        self.dns_servers = [
-            dns_node.DNSServer(
-                dns_node.ZoneResolver(self.store),
-                address="127.0.0.1",
-                port=self.dns_port,
-                tcp=False,
-                logger=dns_node.DNSLogger(log="-request,-reply,-truncated,-error"),
-            ),
-            dns_node.DNSServer(
-                dns_node.ZoneResolver(self.store),
-                address="127.0.0.1",
-                port=self.dns_port,
-                tcp=True,
-                logger=dns_node.DNSLogger(log="-request,-reply,-truncated,-error"),
-            ),
-        ]
+        self.hooks = dns_node.NodeHooks()
+        self.max_udp_size = max_udp_size
+        self.resolver = dns_node.ZoneResolver(
+            self.store, self.hooks, max_udp_size=max_udp_size
+        )
+        self.app = dns_node.build_app(self.store, self.hooks, max_udp_size)
+        quiet = dns_node.DNSLogger(log="-request,-reply,-truncated,-error")
+        self.dns_servers = dns_node.build_dns_servers(
+            self.resolver, "127.0.0.1", self.dns_port, quiet
+        )
         self._uv: UvicornInThread | None = None
 
     def __enter__(self):
@@ -105,6 +98,13 @@ class NodeRig:
     def inject_delay(self, ms: int) -> None:
         httpx.post(f"{self.api_url}/admin/delay", params={"ms": ms}, timeout=2)
 
+    def drop_large_udp(self, enabled: bool = True) -> None:
+        httpx.post(
+            f"{self.api_url}/admin/drop_large_udp",
+            params={"enabled": enabled},
+            timeout=2,
+        )
+
 
 @pytest.fixture()
 def rig() -> Iterator[dict]:
@@ -117,6 +117,9 @@ def rig() -> Iterator[dict]:
             coalesce_ms=300,
             push_timeout=2.0,
             dns_timeout=1.0,
+            edns_udp_size=1232,
+            # Short cooldown so recovery can be asserted inside one test.
+            edns_cooldown_seconds=0.5,
         )
         planner_app = build_planner_app(planner)
         with TestClient(planner_app) as client:

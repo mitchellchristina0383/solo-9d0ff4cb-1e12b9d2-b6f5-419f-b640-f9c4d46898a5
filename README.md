@@ -7,9 +7,10 @@
 ## 结构
 
 ```
-app/dns_node.py    一台权威 DNS 节点：dnslib UDP/TCP 服务 + POST /zone 控制面
-app/planner.py     编排器：订单、发布、就绪探测、重试、合并发布
-scripts/demo.py    通过 HTTP API 演示：节点不同步、节点下发失败、迟到旧更新、合并发布
+app/dns_node.py    一台权威 DNS 节点：dnslib UDP/TCP 服务 + POST /zone 控制面（支持 EDNS(0)）
+app/planner.py     编排器：订单、发布、就绪探测、重试、合并发布、EDNS 传输降级/冷却
+scripts/demo.py    通过 HTTP API 演示：节点不同步、节点下发失败、迟到旧更新、合并发布、
+                   大应答单包取全、单节点大 UDP 丢包降级与恢复
 tests/             端到端测试（真实 DNS socket + 真实 HTTP）
 ```
 
@@ -18,14 +19,15 @@ tests/             端到端测试（真实 DNS socket + 真实 HTTP）
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | POST | `/orders` | `{order_id, name, txt_value}` 登记订单；相同订单重复登记幂等返回 200 |
-| GET | `/orders?status=open` | 列出订单 |
+| GET | `/orders` | 列出订单 |
 | GET | `/orders/{id}` | 单笔订单 |
-| GET | `/orders/{id}/readiness` | 查两台 DNS 的实际 TXT；都含该值才 `ready=true`，否则 `missing_nodes` 指明是哪台 |
+| GET | `/orders/{id}/readiness` | 查两台 DNS 的实际 TXT；都含该值才 `ready=true`，否则 `missing_nodes` 指明是哪台；每个节点返回本次依次试过的 `transports` |
 | POST | `/orders/{id}/close` | 结束订单；只撤下其他未结束订单用不到的值 |
 | POST | `/retry` | 按**当前未结束订单**重新下发，绝不回放旧快照 |
 | POST | `/publish` | 立即下发当前待同步的域名 |
 | POST | `/mode` | `{mode: immediate|coalesced, coalesce_ms}` 逐次发布 / 短暂合并连续变更 |
-| GET | `/state` | 订单、期望值、每台节点的确认情况与发布事件 |
+| GET | `/state` | 订单、期望值、每台节点的确认情况、冷却状态与发布事件 |
+| GET | `/transport` | 每台节点的 EDNS 冷却状态、各传输方式（edns-udp/udp/tcp）尝试次数与逐次查询历史 |
 
 ### 节点 API
 
@@ -33,9 +35,10 @@ tests/             端到端测试（真实 DNS socket + 真实 HTTP）
 | --- | --- | --- |
 | POST | `/zone` | `{name, values, ttl, generation}` 用完整值集替换该名记录 |
 | GET | `/zone` | 当前 zone 快照 |
-| GET | `/health` | 健康信息 |
+| GET | `/health` | 健康信息，含 EDNS 上限、丢包开关与大 UDP/TCP/截断计数 |
 | POST | `/admin/fail?after=N` | 演示/测试钩子：接受 N 次后开始返回 503（`-1` 关闭） |
 | POST | `/admin/delay?ms=N` | 演示/测试钩子：把后续下发延迟 N 毫秒应用（`0` 关闭） |
+| POST | `/admin/drop_large_udp?enabled=true` | 演示/测试钩子：静默丢弃所有 >512 字节的 UDP 应答（模拟大 UDP 被黑洞），TCP 与小 UDP 不受影响 |
 
 DNS 数据面在容器内是 53/udp 和 53/tcp；宿主机映射为 ns1 `5301`、ns2 `5302`。
 
@@ -43,9 +46,9 @@ DNS 数据面在容器内是 53/udp 和 53/tcp；宿主机映射为 ns1 `5301`�
 
 - **共享校验域名的值不提前删除**：每次发布的值 = 所有 `open` 订单在该名下的
   值的并集。结束订单后重算并集，只撤下没有其他 open 订单引用的值。
-- **就绪以 DNS 实际结果为准**：`/readiness` 直接向两台 DNS 发 TXT 查询（UDP，
-  被截断则走 TCP），只有两台都查到该订单的 TXT 值才报可校验；否则列出
-  `missing_nodes` 与原因（无记录 / 只有别的值 / 不可达）。
+- **就绪以 DNS 实际结果为准**：`/readiness` 直接向两台 DNS 发 TXT 查询，只有两台
+  都查到该订单的 TXT 值才报可校验；否则列出 `missing_nodes` 与原因（无记录 /
+  只有别的值 / 不可达）。
 - **迟到旧更新不能覆盖新记录**：每次发布携带单调递增的 `generation`；节点按
   **同名** 记录比较，较旧的 generation 返回 `stale` 并丢弃。不同名的更新互不影响。
   节点还支持延迟应用，用来复现"旧更新迟到"。
@@ -55,6 +58,31 @@ DNS 数据面在容器内是 53/udp 和 53/tcp；宿主机映射为 ns1 `5301`�
 - **逐次 / 合并发布**：`immediate` 每次变更立即下发；`coalesced` 在
   `coalesce_ms` 窗口内合并连续变更（防抖，窗口内再有变更会重置计时），
   窗口结束一次性下发。
+
+## EDNS(0) 传输策略
+
+续签查验要读取整组 TXT，一个校验名下可能挂着多笔订单的值。没有 EDNS(0) 时，
+UDP 应答一旦超过 512 字节就得再发一次 TCP 查询。编排器与两台权威节点因此都
+启用 EDNS(0)：
+
+- **能放下就一个 UDP 包回完**：编排器的查询带 OPT 伪记录，声明自己的接收上限
+  （`EDNS_UDP_SIZE`，默认 1232）。权威节点按 `min(本次请求声明大小, 自身上限
+  EDNS_MAX_UDP_SIZE，默认 1232)` 回包；整组 TXT 放得下就在单个 UDP 数据报里
+  返回，并在 OPT 里回填协商出的大小。
+- **未声明扩展仍按 512 处理**：请求不带 OPT 时，节点沿用经典 512 字节上限；
+  超过就置 TC 且不带任何应答段。
+- **放不下就截断**：无论 EDNS 与否，完整应答超过本次有效上限时节点置 TC，
+  编排器改用 TCP 取全量。这是普通截断，**不**触发冷却。
+- **扩展 UDP 超时 → TCP → 冷却**：某节点的扩展 UDP 查询超时（模拟大报文被
+  中间设备黑洞）时，编排器立刻用 TCP 重查；**只有 TCP 拿回完整（无 TC）应答，
+  证明节点本身健康，才让该节点进入冷却期**。TCP 也失败则只记错误、不进冷却。
+- **冷却期可配置**：时长由编排器 `EDNS_COOLDOWN_S`（默认 30s，compose 里为 5s）
+  控制。冷却期间该节点改用普通 UDP（截断再走 TCP），另一台节点照常走扩展 UDP。
+  到期后自动重试扩展 UDP，成功即退出冷却。
+- **全程可查**：`GET /transport` 返回每台节点的冷却是否生效、到期时间、进入
+  冷却次数、`edns-udp/udp/tcp` 各自尝试次数以及最近 100 次查询的传输历史；
+  单次 `/readiness` 的每个节点也带 `transports` 与 `edns_cooldown_active`。
+  在 `http://127.0.0.1:8000/docs` 可直接在线查验。
 
 ## 运行
 
@@ -71,10 +99,11 @@ python scripts/demo.py            # 默认指向上面三个地址
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-python -m app.dns_node --node ns1 --dns-port 5301 --api-port 8053 &
-python -m app.dns_node --node ns2 --dns-port 5302 --api-port 8054 &
+python -m app.dns_node --node ns1 --dns-port 5301 --api-port 8053 --max-udp-size 1232 &
+python -m app.dns_node --node ns2 --dns-port 5302 --api-port 8054 --max-udp-size 1232 &
 NODE1_API=http://127.0.0.1:8053 NODE1_DNS=127.0.0.1:5301 \
 NODE2_API=http://127.0.0.1:8054 NODE2_DNS=127.0.0.1:5302 \
+EDNS_UDP_SIZE=1232 EDNS_COOLDOWN_S=30 \
 python -m app.planner &
 python scripts/demo.py
 ```
@@ -96,12 +125,19 @@ pytest -q
 4. ns2 拒绝下发：ns1 继续服务，`/readiness` 指出 ns2；恢复后 `/retry` 使两台收敛。
 5. 直接向节点发送旧 generation：返回 `stale`，新记录保持不变。
 6. 切到 `coalesced` 模式登记新订单：窗口结束一次下发，两台节点都可查。
+7. EDNS(0)：超过 512 字节的整组 TXT 用一个 UDP 数据报取全（实测应答 716 字节）；
+   随后对 ns2 开启大 UDP 丢包，查验编排器超时后走 TCP、只让 ns2 进冷却、
+   ns1 照常扩展 UDP，冷却期用普通 UDP/TCP，恢复并到期后自动回到扩展 UDP。
+   全过程在 `/docs` 与 `GET /transport` 可查。
 
 ## 已知限制
 
 - 两台节点的 zone 是内存态，进程重启即清空；没有持久化或真正的 zone transfer。
 - 编排器与节点的控制面没有鉴权（用于本地演示）。
-- `/admin/fail` 与 `/admin/delay` 是演示钩子，会改变节点行为，生产部署应移除。
+- `/admin/fail`、`/admin/delay` 与 `/admin/drop_large_udp` 是演示钩子，会改变
+  节点行为，生产部署应移除。
 - 没有实现 TXT 值的逐字符 ACME 校验（如 digest 大小写），只做原值比对。
 - 合并发布的定时器是进程内的；进程崩溃会丢失未下发的合并批次。
 - 未做多编排器实例的分布式协调（单实例假设）。
+- EDNS(0) 只协商 UDP 载荷大小（OPT RR，无额外 EDNS 选项）；不实现 DNS COOKIE、
+  ECS 等选项，也不做扩展 RCODE 处理。冷却状态是编排器进程内的，重启即清空。
